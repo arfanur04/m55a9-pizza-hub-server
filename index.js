@@ -3,7 +3,8 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 // ===== CONFIG =====
 const PORT = process.env.PORT || 5000;
@@ -157,6 +158,170 @@ app.get("/", (req, res) => {
 app.get("/api/health", (req, res) => {
   res.json({ ok: true });
 });
+
+// ===== HELPERS: ids & user serialization =====
+// __HELPERS__ (pagination, zod schemas, plan helpers are added in the next step)
+
+function toId(value) {
+  if (value instanceof ObjectId) return value;
+  if (typeof value !== "string" || !value) return null;
+  return ObjectId.isValid(value) ? new ObjectId(value) : null;
+}
+
+function requireId(value) {
+  const id = toId(value);
+  if (!id) throw new AppError(400, "INVALID_ID", "Invalid id provided.");
+  return id;
+}
+
+// Whitelisted user fields — never leak password hashes or adapter internals.
+function sanitizeUser(user) {
+  if (!user) return null;
+  return {
+    _id: String(user._id),
+    name: user.name ?? null,
+    email: user.email ?? null,
+    image: user.image ?? null,
+    role: user.role ?? "customer",
+    isBlocked: Boolean(user.isBlocked),
+    businessName: user.businessName ?? null,
+    subscriptionPlan: user.subscriptionPlan ?? "free",
+    subscriptionExpiresAt: user.subscriptionExpiresAt ?? null,
+    cancelAtPeriodEnd: Boolean(user.cancelAtPeriodEnd),
+    stripeCustomerId: user.stripeCustomerId ?? null,
+    stripeSubscriptionId: user.stripeSubscriptionId ?? null,
+    ...(user.createdAt ? { createdAt: user.createdAt } : {}),
+    ...(user.updatedAt ? { updatedAt: user.updatedAt } : {}),
+  };
+}
+
+async function findUserById(idString) {
+  const users = await getCollection("users");
+  const oid = toId(idString);
+  if (oid) {
+    const byObjectId = await users.findOne({ _id: oid });
+    if (byObjectId) return byObjectId;
+  }
+  // Better Auth's Mongo adapter may store _id as a plain string in some setups.
+  return users.findOne({ _id: String(idString) });
+}
+
+// ===== MIDDLEWARE: AUTH (Better Auth JWT via remote JWKS) =====
+let jwks = null;
+function getJwks() {
+  if (!AUTH_JWKS_URL) throw configError("AUTH_JWKS_URL");
+  try {
+    if (!jwks) jwks = createRemoteJWKSet(new URL(AUTH_JWKS_URL));
+  } catch {
+    throw configError("AUTH_JWKS_URL");
+  }
+  return jwks;
+}
+
+async function verifyAndLoadUser(token) {
+  let payload;
+  try {
+    payload = await jwtVerify(token, getJwks(), {
+      ...(AUTH_ISSUER ? { issuer: AUTH_ISSUER } : {}),
+      ...(AUTH_AUDIENCE ? { audience: AUTH_AUDIENCE } : {}),
+    });
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    throw new AppError(401, "INVALID_TOKEN", "Token is invalid or expired.");
+  }
+  const subject = payload.sub || payload.id;
+  if (!subject) throw new AppError(401, "INVALID_TOKEN", "Token is invalid or expired.");
+  const user = await findUserById(subject);
+  if (!user) throw new AppError(403, "USER_NOT_FOUND", "User not found.");
+  return user;
+}
+
+function bearerToken(req) {
+  const header = req.headers.authorization || "";
+  const [scheme, token] = header.split(" ");
+  if (!/^Bearer$/i.test(scheme || "") || !token) return null;
+  return token.trim();
+}
+
+const requireAuth = asyncHandler(async (req, res, next) => {
+  const token = bearerToken(req);
+  if (!token) {
+    throw new AppError(401, "UNAUTHORIZED", "Missing or invalid Authorization header.");
+  }
+  const user = await verifyAndLoadUser(token);
+  if (user.isBlocked) {
+    throw new AppError(403, "USER_BLOCKED", "Your account has been blocked.");
+  }
+  req.dbUser = user;
+  req.user = sanitizeUser(user);
+  next();
+});
+
+const optionalAuth = asyncHandler(async (req, res, next) => {
+  const token = bearerToken(req);
+  if (!token) return next();
+  try {
+    const user = await verifyAndLoadUser(token);
+    if (!user.isBlocked) {
+      req.dbUser = user;
+      req.user = sanitizeUser(user);
+    }
+  } catch {
+    // Public route: an invalid/expired token is treated as anonymous.
+  }
+  next();
+});
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return next(new AppError(401, "UNAUTHORIZED", "Authentication required."));
+    }
+    if (!roles.includes(req.user.role)) {
+      return next(new AppError(403, "FORBIDDEN", "You do not have permission to perform this action."));
+    }
+    next();
+  };
+}
+
+// ===== ROUTES: CURRENT USER =====
+app.get("/api/me", requireAuth, asyncHandler(async (req, res) => {
+  res.json({ data: req.user });
+}));
+
+app.patch("/api/me", requireAuth, asyncHandler(async (req, res) => {
+  const body = req.body || {};
+  const updates = {};
+  const details = {};
+  if ("name" in body) {
+    if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 100) {
+      details.name = "Name must be a non-empty string (max 100 characters).";
+    } else updates.name = body.name.trim();
+  }
+  if ("image" in body) {
+    if (body.image !== null && (typeof body.image !== "string" || body.image.length > 2000)) {
+      details.image = "Image must be a URL string.";
+    } else updates.image = body.image;
+  }
+  // businessName is vendor-only; other roles have it stripped.
+  if ("businessName" in body && req.user.role === "vendor") {
+    if (body.businessName !== null && (typeof body.businessName !== "string" || body.businessName.length > 120)) {
+      details.businessName = "Business name must be a string (max 120 characters).";
+    } else updates.businessName = body.businessName;
+  }
+  if (Object.keys(details).length > 0) {
+    throw new AppError(400, "VALIDATION_ERROR", "Validation failed.", details);
+  }
+  // role / isBlocked / subscriptionPlan / email etc. are intentionally ignored.
+  if (Object.keys(updates).length === 0) {
+    return res.json({ data: req.user });
+  }
+  const users = await getCollection("users");
+  updates.updatedAt = new Date();
+  await users.updateOne({ _id: req.dbUser._id }, { $set: updates });
+  const updated = await findUserById(req.user._id);
+  res.json({ data: sanitizeUser(updated) });
+}));
 
 // __NEXT_SECTION__
 
