@@ -912,6 +912,213 @@ app.delete("/api/vendor/menu-items/:id", requireAuth, requireRole("vendor"), asy
   res.json({ data: { _id: String(item._id), deleted: true } });
 }));
 
+// ===== ROUTES: ORDERS =====
+function lookupByIdString(from, localField, as, project) {
+  return {
+    $lookup: {
+      from,
+      let: { lid: { $toString: localField } },
+      pipeline: [
+        { $match: { $expr: { $eq: [{ $toString: "$_id" }, "$$lid"] } } },
+        { $project: project },
+      ],
+      as,
+    },
+  };
+}
+
+function orderLookupStages() {
+  return [
+    lookupByIdString("menuItems", "$itemId", "item", {
+      _id: 1,
+      itemName: 1,
+      images: 1,
+      price: 1,
+      category: 1,
+    }),
+    lookupByIdString("users", "$customerId", "customer", { _id: 1, name: 1, email: 1, image: 1 }),
+    lookupByIdString("users", "$vendorId", "vendor", {
+      _id: 1,
+      name: 1,
+      businessName: 1,
+      image: 1,
+    }),
+  ];
+}
+
+async function findPopulatedOrder(oid) {
+  const orders = await getCollection("orders");
+  const rows = await orders.aggregate([{ $match: { _id: oid } }, ...orderLookupStages()]).toArray();
+  return rows[0] || null;
+}
+
+async function listPopulatedOrders(filter, page, limit) {
+  const orders = await getCollection("orders");
+  const total = await orders.countDocuments(filter);
+  const rows = await orders
+    .aggregate([
+      { $match: filter },
+      ...orderLookupStages(),
+      { $sort: { createdAt: -1 } },
+      { $skip: (page - 1) * limit },
+      { $limit: limit },
+    ])
+    .toArray();
+  return { rows, total };
+}
+
+async function getOrderOr404(req) {
+  const oid = requireId(req.params.id);
+  const orders = await getCollection("orders");
+  const order = await orders.findOne({ _id: oid });
+  if (!order) throw new AppError(404, "NOT_FOUND", "Order not found.");
+  return order;
+}
+
+const orderListQuerySchema = z.object({
+  status: z.enum(["pending", "accepted", "rejected", "cancelled"]).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
+});
+
+app.post("/api/orders", requireAuth, asyncHandler(async (req, res) => {
+  if (req.user.role === "vendor") {
+    throw new AppError(403, "VENDORS_CANNOT_ORDER", "Vendors cannot place orders.");
+  }
+  if (req.user.role !== "customer") {
+    throw new AppError(403, "FORBIDDEN", "Only customers can place orders.");
+  }
+  const parsed = parseWithSchema(orderCreateSchema, req.body || {});
+  const itemOid = requireId(parsed.itemId);
+  const menuItems = await getCollection("menuItems");
+  const item = await menuItems.findOne({ _id: itemOid });
+  if (!item || item.status !== "approved") {
+    throw new AppError(404, "NOT_FOUND", "Menu item not found.");
+  }
+  const customerOid = requireId(req.user._id);
+  if (String(item.vendorId) === req.user._id) {
+    throw new AppError(403, "FORBIDDEN", "You cannot order your own item.");
+  }
+  if (parsed.deliveryDate < todayString()) {
+    throw new AppError(400, "VALIDATION_ERROR", "Validation failed.", {
+      deliveryDate: "Delivery date must be today or later.",
+    });
+  }
+  const orders = await getCollection("orders");
+  const duplicate = await orders.findOne({
+    customerId: customerOid,
+    itemId: itemOid,
+    deliveryDate: parsed.deliveryDate,
+    status: { $in: ["pending", "accepted"] },
+  });
+  if (duplicate) {
+    throw new AppError(409, "DUPLICATE_ORDER", "You already have an active order for this item on this date.");
+  }
+  const now = new Date();
+  const doc = {
+    itemId: itemOid,
+    vendorId: toId(item.vendorId) || item.vendorId,
+    customerId: customerOid,
+    deliveryDate: parsed.deliveryDate,
+    deliveryAddress: parsed.deliveryAddress,
+    message: parsed.message || "",
+    status: "pending",
+    statusHistory: [{ status: "pending", at: now }],
+    createdAt: now,
+    updatedAt: now,
+  };
+  const { insertedId } = await orders.insertOne(doc);
+  const created = await findPopulatedOrder(insertedId);
+  res.status(201).json({ data: serializeOrder(created) });
+}));
+
+app.get("/api/orders/mine", requireAuth, requireRole("customer"), asyncHandler(async (req, res) => {
+  const q = parseWithSchema(orderListQuerySchema, req.query);
+  const { page, limit } = parsePagination({ page: q.page, limit: q.limit });
+  const filter = { customerId: requireId(req.user._id) };
+  if (q.status) filter.status = q.status;
+  const { rows, total } = await listPopulatedOrders(filter, page, limit);
+  res.json({ data: rows.map(serializeOrder), meta: paginationMeta(total, page, limit) });
+}));
+
+app.get("/api/orders/:id", requireAuth, asyncHandler(async (req, res) => {
+  const order = await getOrderOr404(req);
+  const isOwnerCustomer = req.user.role === "customer" && String(order.customerId) === req.user._id;
+  if (!isOwnerCustomer && req.user.role !== "admin") {
+    throw new AppError(403, "FORBIDDEN", "You do not have permission to view this order.");
+  }
+  const populated = await findPopulatedOrder(order._id);
+  res.json({ data: serializeOrder(populated) });
+}));
+
+app.patch("/api/orders/:id/cancel", requireAuth, requireRole("customer"), asyncHandler(async (req, res) => {
+  const order = await getOrderOr404(req);
+  if (String(order.customerId) !== req.user._id) {
+    throw new AppError(403, "FORBIDDEN", "You can only cancel your own orders.");
+  }
+  if (order.status !== "pending") {
+    throw new AppError(409, "INVALID_STATE", "Only a pending order can be cancelled.");
+  }
+  const now = new Date();
+  const orders = await getCollection("orders");
+  await orders.updateOne(
+    { _id: order._id },
+    {
+      $set: { status: "cancelled", updatedAt: now },
+      $push: { statusHistory: { status: "cancelled", at: now } },
+    }
+  );
+  const updated = await findPopulatedOrder(order._id);
+  res.json({ data: serializeOrder(updated) });
+}));
+
+app.get("/api/vendor/orders", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const q = parseWithSchema(orderListQuerySchema, req.query);
+  const { page, limit } = parsePagination({ page: q.page, limit: q.limit });
+  const filter = { vendorId: requireId(req.user._id) };
+  if (q.status) filter.status = q.status;
+  const { rows, total } = await listPopulatedOrders(filter, page, limit);
+  res.json({ data: rows.map(serializeOrder), meta: paginationMeta(total, page, limit) });
+}));
+
+app.get("/api/vendor/orders/:id", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const order = await getOrderOr404(req);
+  if (String(order.vendorId) !== req.user._id) {
+    throw new AppError(403, "FORBIDDEN", "You do not have permission to view this order.");
+  }
+  const populated = await findPopulatedOrder(order._id);
+  res.json({ data: serializeOrder(populated) });
+}));
+
+async function vendorTransitionOrder(req, res, newStatus) {
+  const order = await getOrderOr404(req);
+  if (String(order.vendorId) !== req.user._id) {
+    throw new AppError(403, "FORBIDDEN", "You can only act on orders for your own items.");
+  }
+  if (order.status !== "pending") {
+    throw new AppError(409, "INVALID_STATE", "Only a pending order can be accepted or rejected.");
+  }
+  const now = new Date();
+  const orders = await getCollection("orders");
+  await orders.updateOne(
+    { _id: order._id },
+    {
+      $set: { status: newStatus, updatedAt: now },
+      $push: { statusHistory: { status: newStatus, at: now } },
+    }
+  );
+  const updated = await findPopulatedOrder(order._id);
+  res.json({ data: serializeOrder(updated) });
+}
+
+app.patch("/api/vendor/orders/:id/accept", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  await vendorTransitionOrder(req, res, "accepted");
+}));
+
+app.patch("/api/vendor/orders/:id/reject", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  await vendorTransitionOrder(req, res, "rejected");
+}));
+
 // __NEXT_SECTION__
 
 // ===== 404 & CENTRAL ERROR HANDLER =====
