@@ -139,7 +139,214 @@ app.use(
   })
 );
 
-// __WEBHOOK_ROUTE__ (mounted before express.json(), added in the Stripe webhook step)
+// ===== ROUTES: STRIPE WEBHOOK (raw body, must stay before express.json()) =====
+function stripeIdValue(value) {
+  if (!value) return null;
+  if (typeof value === "string") return value;
+  return value.id || null;
+}
+
+function subscriptionPeriodEnd(subscription) {
+  if (!subscription) return null;
+  const seconds =
+    subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end || null;
+  return seconds ? new Date(seconds * 1000) : null;
+}
+
+async function findUserByStripeIds(subscriptionId, customerId) {
+  const or = [];
+  if (subscriptionId) or.push({ stripeSubscriptionId: subscriptionId });
+  if (customerId) or.push({ stripeCustomerId: customerId });
+  if (or.length === 0) return null;
+  const users = await getCollection("users");
+  return users.findOne({ $or: or });
+}
+
+async function insertTransactionIdempotent(doc) {
+  const transactions = await getCollection("transactions");
+  const or = [];
+  if (doc.stripeInvoiceId) or.push({ stripeInvoiceId: doc.stripeInvoiceId });
+  if (doc.stripeSessionId) or.push({ stripeSessionId: doc.stripeSessionId });
+  if (or.length > 0) {
+    const existing = await transactions.findOne({ $or: or });
+    if (existing) {
+      // A formerly failed invoice that is now paid is upgraded in place,
+      // everything else is skipped so webhook retries stay idempotent.
+      if (existing.status === "failed" && doc.status === "paid") {
+        await transactions.updateOne(
+          { _id: existing._id },
+          { $set: { status: "paid", amount: doc.amount, currency: doc.currency } }
+        );
+      }
+      return existing;
+    }
+  }
+  try {
+    const { insertedId } = await transactions.insertOne(doc);
+    return { _id: insertedId, ...doc };
+  } catch (err) {
+    if (err && err.code === 11000) return null; // duplicate, already recorded
+    throw err;
+  }
+}
+
+async function handleStripeEvent(event) {
+  const stripe = getStripe();
+  const obj = event.data?.object || {};
+
+  if (event.type === "checkout.session.completed") {
+    if (obj.payment_status !== "paid") return;
+    const vendorId = obj.metadata?.vendorId || obj.client_reference_id;
+    if (!vendorId) return;
+    const user = await findUserById(vendorId);
+    if (!user) return;
+    const subscriptionId = stripeIdValue(obj.subscription);
+    const customerId = stripeIdValue(obj.customer);
+    let periodEnd = null;
+    if (subscriptionId) {
+      try {
+        periodEnd = subscriptionPeriodEnd(await stripe.subscriptions.retrieve(subscriptionId));
+      } catch (err) {
+        console.error("[stripe] could not retrieve subscription:", err?.message || err);
+      }
+    }
+    if (!periodEnd) periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    const users = await getCollection("users");
+    await users.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          subscriptionPlan: "premium",
+          subscriptionExpiresAt: periodEnd,
+          stripeCustomerId: customerId || user.stripeCustomerId || null,
+          stripeSubscriptionId: subscriptionId || user.stripeSubscriptionId || null,
+          cancelAtPeriodEnd: false,
+          updatedAt: new Date(),
+        },
+      }
+    );
+    await insertTransactionIdempotent({
+      vendorId: user._id,
+      plan: "premium",
+      amount: obj.amount_total != null ? obj.amount_total / 100 : 0,
+      currency: obj.currency || "usd",
+      stripeSessionId: obj.id,
+      stripeSubscriptionId: subscriptionId,
+      stripeInvoiceId: stripeIdValue(obj.invoice),
+      status: "paid",
+      createdAt: new Date(),
+    });
+    return;
+  }
+
+  if (event.type === "invoice.paid" || event.type === "invoice.payment_failed") {
+    const paid = event.type === "invoice.paid";
+    const subscriptionId = stripeIdValue(obj.subscription);
+    const customerId = stripeIdValue(obj.customer);
+    let user = null;
+    const vendorId = obj.subscription_details?.metadata?.vendorId || obj.metadata?.vendorId;
+    if (vendorId) user = await findUserById(vendorId);
+    if (!user) user = await findUserByStripeIds(subscriptionId, customerId);
+    if (!user) return;
+    let periodEnd = null;
+    if (subscriptionId) {
+      try {
+        periodEnd = subscriptionPeriodEnd(await stripe.subscriptions.retrieve(subscriptionId));
+      } catch (err) {
+        console.error("[stripe] could not retrieve subscription for invoice:", err?.message || err);
+      }
+    }
+    if (paid) {
+      const users = await getCollection("users");
+      const updates = {
+        subscriptionPlan: "premium",
+        cancelAtPeriodEnd: Boolean(user.cancelAtPeriodEnd),
+        updatedAt: new Date(),
+      };
+      if (periodEnd) updates.subscriptionExpiresAt = periodEnd;
+      if (customerId) updates.stripeCustomerId = customerId;
+      if (subscriptionId) updates.stripeSubscriptionId = subscriptionId;
+      await users.updateOne({ _id: user._id }, { $set: updates });
+    }
+    const paidAmount = paid ? obj.amount_paid ?? obj.amount_due ?? 0 : obj.amount_due ?? 0;
+    await insertTransactionIdempotent({
+      vendorId: user._id,
+      plan: "premium",
+      amount: paidAmount / 100,
+      currency: obj.currency || "usd",
+      stripeSessionId: null,
+      stripeSubscriptionId: subscriptionId || user.stripeSubscriptionId || null,
+      stripeInvoiceId: obj.id || null,
+      status: paid ? "paid" : "failed",
+      createdAt: new Date(),
+    });
+    return;
+  }
+
+  if (event.type === "customer.subscription.updated") {
+    const user = await findUserByStripeIds(obj.id, stripeIdValue(obj.customer));
+    if (!user) return;
+    const periodEnd = subscriptionPeriodEnd(obj);
+    const updates = {
+      cancelAtPeriodEnd: Boolean(obj.cancel_at_period_end),
+      updatedAt: new Date(),
+    };
+    if (periodEnd) updates.subscriptionExpiresAt = periodEnd;
+    if (stripeIdValue(obj.customer)) updates.stripeCustomerId = stripeIdValue(obj.customer);
+    updates.stripeSubscriptionId = obj.id;
+    const users = await getCollection("users");
+    if (obj.status === "canceled") {
+      await users.updateOne(
+        { _id: user._id },
+        { $set: { ...updates, subscriptionPlan: "free", stripeSubscriptionId: null, cancelAtPeriodEnd: false } }
+      );
+      await applyDowngradeRule(user._id);
+    } else {
+      if (obj.status === "active" || obj.status === "trialing") updates.subscriptionPlan = "premium";
+      await users.updateOne({ _id: user._id }, { $set: updates });
+    }
+    return;
+  }
+
+  if (event.type === "customer.subscription.deleted") {
+    const user = await findUserByStripeIds(obj.id, stripeIdValue(obj.customer));
+    if (!user) return;
+    const users = await getCollection("users");
+    await users.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          subscriptionPlan: "free",
+          subscriptionExpiresAt: null,
+          stripeSubscriptionId: null,
+          cancelAtPeriodEnd: false,
+          updatedAt: new Date(),
+        },
+      }
+    );
+    await applyDowngradeRule(user._id);
+  }
+}
+
+app.post("/api/stripe/webhook", express.raw({ type: "application/json" }), asyncHandler(async (req, res) => {
+  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!secret) throw configError("STRIPE_WEBHOOK_SECRET");
+  const stripe = getStripe();
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], secret);
+  } catch (err) {
+    console.error("[stripe] webhook signature verification failed:", err?.message || err);
+    throw new AppError(400, "INVALID_SIGNATURE", "Invalid webhook signature.");
+  }
+  try {
+    await handleStripeEvent(event);
+  } catch (err) {
+    console.error("[stripe] webhook handling failed:", err?.message || err);
+    throw new AppError(500, "WEBHOOK_HANDLER_ERROR", "Webhook handler failed.");
+  }
+  res.json({ received: true });
+}));
 
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
