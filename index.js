@@ -5,6 +5,7 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { z } from "zod";
 
 // ===== CONFIG =====
 const PORT = process.env.PORT || 5000;
@@ -160,7 +161,284 @@ app.get("/api/health", (req, res) => {
 });
 
 // ===== HELPERS: ids & user serialization =====
-// __HELPERS__ (pagination, zod schemas, plan helpers are added in the next step)
+const CATEGORIES = [
+  { slug: "classic", label: "Classic Pizzas" },
+  { slug: "vegetarian", label: "Vegetarian Pizzas" },
+  { slug: "meat-lovers", label: "Meat Lovers" },
+  { slug: "specialty", label: "Specialty / Gourmet Pizzas" },
+  { slug: "sides", label: "Sides & Appetizers" },
+  { slug: "beverages-desserts", label: "Beverages & Desserts" },
+];
+const CATEGORY_SLUGS = CATEGORIES.map((c) => c.slug);
+const FREE_ITEM_LIMIT = 3;
+const ACTIVE_ITEM_STATUSES = ["pending", "approved"];
+
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parsePagination(query, { defaultLimit = 12, maxLimit = 50 } = {}) {
+  let page = parseInt(query.page, 10);
+  let limit = parseInt(query.limit, 10);
+  if (!Number.isFinite(page) || page < 1) page = 1;
+  if (!Number.isFinite(limit) || limit < 1) limit = defaultLimit;
+  if (limit > maxLimit) limit = maxLimit;
+  return { page, limit, skip: (page - 1) * limit };
+}
+
+function paginationMeta(total, page, limit) {
+  return { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) };
+}
+
+function parseBooleanQuery(value) {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (value === true || value === "true" || value === "1") return true;
+  if (value === false || value === "false" || value === "0") return false;
+  return undefined;
+}
+
+// --- Premium / plan rules ---
+// Pure check: premium only if plan is premium AND expiry is in the future.
+function isPremium(user) {
+  if (!user || user.subscriptionPlan !== "premium" || !user.subscriptionExpiresAt) return false;
+  return new Date(user.subscriptionExpiresAt).getTime() > Date.now();
+}
+
+// Downgrade rule: keep the 3 oldest active items, set the rest to inactive.
+async function applyDowngradeRule(vendorId) {
+  const oid = toId(vendorId);
+  if (!oid) return;
+  const menuItems = await getCollection("menuItems");
+  const active = await menuItems
+    .find({ vendorId: oid, status: { $in: ACTIVE_ITEM_STATUSES } })
+    .sort({ createdAt: 1, _id: 1 })
+    .toArray();
+  const excess = active.slice(FREE_ITEM_LIMIT).map((i) => i._id);
+  if (excess.length > 0) {
+    await menuItems.updateMany(
+      { _id: { $in: excess } },
+      { $set: { status: "inactive", updatedAt: new Date() } }
+    );
+  }
+}
+
+// Lazily downgrade an expired premium user (mutates the passed document copy).
+async function lazyDowngradeIfExpired(user) {
+  if (!user || user.subscriptionPlan !== "premium" || !user.subscriptionExpiresAt) return user;
+  if (new Date(user.subscriptionExpiresAt).getTime() > Date.now()) return user;
+  const users = await getCollection("users");
+  await users.updateOne(
+    { _id: user._id },
+    { $set: { subscriptionPlan: "free", cancelAtPeriodEnd: false, updatedAt: new Date() } }
+  );
+  user.subscriptionPlan = "free";
+  user.cancelAtPeriodEnd = false;
+  await applyDowngradeRule(user._id);
+  return user;
+}
+
+async function countActiveItems(vendorId) {
+  const oid = toId(vendorId);
+  if (!oid) return 0;
+  const menuItems = await getCollection("menuItems");
+  return menuItems.countDocuments({ vendorId: oid, status: { $in: ACTIVE_ITEM_STATUSES } });
+}
+
+async function assertPlanLimit(vendorId, user) {
+  if (isPremium(user)) return;
+  const count = await countActiveItems(vendorId);
+  if (count >= FREE_ITEM_LIMIT) {
+    throw new AppError(
+      403,
+      "PLAN_LIMIT_REACHED",
+      "Free plan allows up to 3 active items. Upgrade to Premium for unlimited items."
+    );
+  }
+}
+
+// --- Zod validation ---
+function parseWithSchema(schema, data) {
+  const result = schema.safeParse(data ?? {});
+  if (!result.success) {
+    const details = {};
+    for (const issue of result.error.issues) {
+      const field = issue.path.join(".") || "_";
+      if (!(field in details)) details[field] = issue.message;
+    }
+    throw new AppError(400, "VALIDATION_ERROR", "Validation failed.", details);
+  }
+  return result.data;
+}
+
+const profileUpdateSchema = z.object({
+  name: z.string().trim().min(1, "Name is required.").max(100).optional(),
+  image: z.string().max(2000).nullable().optional(),
+  businessName: z.string().trim().max(120).nullable().optional(),
+});
+
+const menuItemCreateSchema = z.object({
+  itemName: z.string().trim().min(1, "Item name is required.").max(120),
+  category: z.enum(CATEGORY_SLUGS, { message: "Invalid category." }),
+  description: z.string().trim().min(1, "Description is required.").max(2000),
+  price: z.coerce.number().positive("Price must be greater than 0.").max(100000),
+  location: z.string().trim().min(1, "Location is required.").max(120),
+  images: z.array(z.string().url("Image must be a valid URL.")).min(1, "At least one image is required.").max(4),
+});
+
+const menuItemUpdateSchema = z.object({
+  itemName: z.string().trim().min(1).max(120).optional(),
+  category: z.enum(CATEGORY_SLUGS, { message: "Invalid category." }).optional(),
+  description: z.string().trim().min(1).max(2000).optional(),
+  price: z.coerce.number().positive("Price must be greater than 0.").max(100000).optional(),
+  location: z.string().trim().min(1).max(120).optional(),
+  images: z.array(z.string().url("Image must be a valid URL.")).min(1).max(4).optional(),
+});
+
+const availabilitySchema = z.object({ available: z.boolean({ message: "available must be a boolean." }) });
+
+const orderCreateSchema = z.object({
+  itemId: z.string().trim().min(1, "itemId is required."),
+  deliveryDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "deliveryDate must be YYYY-MM-DD.")
+    .refine((v) => {
+      const [y, m, d] = v.split("-").map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+    }, "deliveryDate is not a valid date."),
+  deliveryAddress: z.string().trim().min(5, "Delivery address is required.").max(300),
+  message: z.string().max(500).optional().default(""),
+});
+
+const adminMenuStatusSchema = z.object({
+  status: z.enum(["approved", "rejected", "inactive", "pending"], { message: "Invalid status." }),
+});
+
+// --- Serialization for API responses ---
+function vendorSummary(v) {
+  const doc = Array.isArray(v) ? v[0] : v;
+  if (!doc) return null;
+  return {
+    _id: String(doc._id),
+    name: doc.name ?? null,
+    businessName: doc.businessName ?? null,
+    image: doc.image ?? null,
+    isPremium: isPremium(doc),
+  };
+}
+
+function serializeMenuItem(item) {
+  if (!item) return null;
+  return {
+    _id: String(item._id),
+    vendorId: String(item.vendorId),
+    itemName: item.itemName,
+    category: item.category,
+    description: item.description,
+    price: item.price,
+    location: item.location,
+    images: item.images || [],
+    status: item.status,
+    createdAt: item.createdAt ?? null,
+    updatedAt: item.updatedAt ?? null,
+    vendor: item.vendor !== undefined ? vendorSummary(item.vendor) : null,
+  };
+}
+
+function firstOf(value) {
+  return Array.isArray(value) ? value[0] || null : value || null;
+}
+
+function serializeOrder(order) {
+  if (!order) return null;
+  const item = firstOf(order.item);
+  const customer = firstOf(order.customer);
+  const vendor = firstOf(order.vendor);
+  return {
+    _id: String(order._id),
+    itemId: String(order.itemId),
+    vendorId: String(order.vendorId),
+    customerId: String(order.customerId),
+    deliveryDate: order.deliveryDate,
+    deliveryAddress: order.deliveryAddress,
+    message: order.message ?? "",
+    status: order.status,
+    statusHistory: order.statusHistory || [],
+    createdAt: order.createdAt ?? null,
+    updatedAt: order.updatedAt ?? null,
+    item: item
+      ? {
+          _id: String(item._id),
+          itemName: item.itemName,
+          images: item.images || [],
+          price: item.price,
+          category: item.category,
+        }
+      : null,
+    customer: customer
+      ? { _id: String(customer._id), name: customer.name ?? null, email: customer.email ?? null, image: customer.image ?? null }
+      : null,
+    vendor: vendor
+      ? { _id: String(vendor._id), name: vendor.name ?? null, businessName: vendor.businessName ?? null, image: vendor.image ?? null }
+      : null,
+  };
+}
+
+function serializeTransaction(tx) {
+  if (!tx) return null;
+  const vendor = firstOf(tx.vendor);
+  return {
+    _id: String(tx._id),
+    vendor: vendor
+      ? { _id: String(vendor._id), name: vendor.name ?? null, email: vendor.email ?? null, businessName: vendor.businessName ?? null }
+      : { _id: tx.vendorId ? String(tx.vendorId) : null, name: null, email: null, businessName: null },
+    vendorId: tx.vendorId ? String(tx.vendorId) : null,
+    plan: tx.plan,
+    amount: tx.amount,
+    currency: tx.currency,
+    status: tx.status,
+    stripeSessionId: tx.stripeSessionId ?? null,
+    stripeSubscriptionId: tx.stripeSubscriptionId ?? null,
+    stripeInvoiceId: tx.stripeInvoiceId ?? null,
+    createdAt: tx.createdAt ?? null,
+  };
+}
+
+function todayString() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function monthKey(date) {
+  const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+async function countByField(collectionName, filter, field) {
+  const col = await getCollection(collectionName);
+  const rows = await col
+    .aggregate([
+      { $match: filter },
+      { $group: { _id: `$${field}`, count: { $sum: 1 } } },
+      { $sort: { _id: 1 } },
+    ])
+    .toArray();
+  return rows.map((r) => ({ [field]: r._id, count: r.count }));
+}
+
+async function ordersOverTime(filter) {
+  const col = await getCollection("orders");
+  const rows = await col
+    .aggregate([
+      { $match: filter },
+      { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } }, count: { $sum: 1 } } },
+      { $sort: { _id: 1 } },
+    ])
+    .toArray();
+  return rows
+    .filter((r) => r._id)
+    .map((r) => ({ month: r._id, count: r.count }));
+}
 
 function toId(value) {
   if (value instanceof ObjectId) return value;
@@ -252,6 +530,7 @@ const requireAuth = asyncHandler(async (req, res, next) => {
   if (user.isBlocked) {
     throw new AppError(403, "USER_BLOCKED", "Your account has been blocked.");
   }
+  await lazyDowngradeIfExpired(user);
   req.dbUser = user;
   req.user = sanitizeUser(user);
   next();
@@ -263,6 +542,7 @@ const optionalAuth = asyncHandler(async (req, res, next) => {
   try {
     const user = await verifyAndLoadUser(token);
     if (!user.isBlocked) {
+      await lazyDowngradeIfExpired(user);
       req.dbUser = user;
       req.user = sanitizeUser(user);
     }
@@ -290,29 +570,15 @@ app.get("/api/me", requireAuth, asyncHandler(async (req, res) => {
 }));
 
 app.patch("/api/me", requireAuth, asyncHandler(async (req, res) => {
-  const body = req.body || {};
+  const parsed = parseWithSchema(profileUpdateSchema, req.body || {});
   const updates = {};
-  const details = {};
-  if ("name" in body) {
-    if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 100) {
-      details.name = "Name must be a non-empty string (max 100 characters).";
-    } else updates.name = body.name.trim();
-  }
-  if ("image" in body) {
-    if (body.image !== null && (typeof body.image !== "string" || body.image.length > 2000)) {
-      details.image = "Image must be a URL string.";
-    } else updates.image = body.image;
-  }
+  if (parsed.name !== undefined) updates.name = parsed.name;
+  if (parsed.image !== undefined) updates.image = parsed.image;
   // businessName is vendor-only; other roles have it stripped.
-  if ("businessName" in body && req.user.role === "vendor") {
-    if (body.businessName !== null && (typeof body.businessName !== "string" || body.businessName.length > 120)) {
-      details.businessName = "Business name must be a string (max 120 characters).";
-    } else updates.businessName = body.businessName;
+  if (parsed.businessName !== undefined && req.user.role === "vendor") {
+    updates.businessName = parsed.businessName;
   }
-  if (Object.keys(details).length > 0) {
-    throw new AppError(400, "VALIDATION_ERROR", "Validation failed.", details);
-  }
-  // role / isBlocked / subscriptionPlan / email etc. are intentionally ignored.
+  // role / isBlocked / subscriptionPlan / email etc. are ignored by the schema.
   if (Object.keys(updates).length === 0) {
     return res.json({ data: req.user });
   }
