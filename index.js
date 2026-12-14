@@ -589,6 +589,141 @@ app.patch("/api/me", requireAuth, asyncHandler(async (req, res) => {
   res.json({ data: sanitizeUser(updated) });
 }));
 
+// ===== ROUTES: PUBLIC =====
+// Lookup that matches users whether their _id is stored as ObjectId or string.
+function menuVendorLookup() {
+  return {
+    $lookup: {
+      from: "users",
+      let: { vid: { $toString: "$vendorId" } },
+      pipeline: [
+        { $match: { $expr: { $eq: [{ $toString: "$_id" }, "$$vid"] } } },
+        {
+          $project: {
+            _id: 1,
+            name: 1,
+            businessName: 1,
+            image: 1,
+            subscriptionPlan: 1,
+            subscriptionExpiresAt: 1,
+          },
+        },
+      ],
+      as: "vendor",
+    },
+  };
+}
+
+app.get("/api/categories", asyncHandler(async (req, res) => {
+  const menuItems = await getCollection("menuItems");
+  const data = await Promise.all(
+    CATEGORIES.map(async ({ slug, label }) => ({
+      slug,
+      label,
+      count: await menuItems.countDocuments({ status: "approved", category: slug }),
+    }))
+  );
+  res.json({ data });
+}));
+
+const menuListQuerySchema = z.object({
+  search: z.string().trim().max(200).optional(),
+  category: z.enum(CATEGORY_SLUGS, { message: "Invalid category." }).optional(),
+  location: z.string().trim().max(120).optional(),
+  minPrice: z.coerce.number().min(0).optional(),
+  maxPrice: z.coerce.number().min(0).optional(),
+  vendorId: z.string().trim().optional(),
+  sort: z.enum(["newest", "price_asc", "price_desc"]).default("newest"),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
+});
+
+app.get("/api/menu-items", asyncHandler(async (req, res) => {
+  const q = parseWithSchema(menuListQuerySchema, req.query);
+  if (q.minPrice !== undefined && q.maxPrice !== undefined && q.minPrice > q.maxPrice) {
+    throw new AppError(400, "VALIDATION_ERROR", "Validation failed.", {
+      minPrice: "minPrice must be less than or equal to maxPrice.",
+    });
+  }
+  const filter = { status: "approved" };
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: "i" };
+    filter.$or = [{ itemName: rx }, { description: rx }, { location: rx }];
+  }
+  if (q.category) filter.category = q.category;
+  if (q.location) filter.location = { $regex: `^${escapeRegex(q.location)}$`, $options: "i" };
+  if (q.minPrice !== undefined || q.maxPrice !== undefined) {
+    filter.price = {};
+    if (q.minPrice !== undefined) filter.price.$gte = q.minPrice;
+    if (q.maxPrice !== undefined) filter.price.$lte = q.maxPrice;
+  }
+  if (q.vendorId) filter.vendorId = requireId(q.vendorId);
+
+  const sort =
+    q.sort === "price_asc" ? { price: 1 } : q.sort === "price_desc" ? { price: -1 } : { createdAt: -1 };
+  const { page, limit, skip } = parsePagination({ page: q.page, limit: q.limit });
+
+  const menuItems = await getCollection("menuItems");
+  const total = await menuItems.countDocuments(filter);
+  const items = await menuItems
+    .aggregate([{ $match: filter }, menuVendorLookup(), { $sort: sort }, { $skip: skip }, { $limit: limit }])
+    .toArray();
+
+  res.json({ data: items.map(serializeMenuItem), meta: paginationMeta(total, page, limit) });
+}));
+
+app.get("/api/menu-items/featured", asyncHandler(async (req, res) => {
+  const q = parseWithSchema(
+    z.object({ limit: z.coerce.number().int().min(1).max(50).default(8) }),
+    req.query
+  );
+  const menuItems = await getCollection("menuItems");
+  const items = await menuItems
+    .aggregate([
+      { $match: { status: "approved" } },
+      menuVendorLookup(),
+      { $sort: { createdAt: -1 } },
+    ])
+    .toArray();
+  // Premium vendors' items first, then newest.
+  items.sort((a, b) => {
+    const pa = isPremium(firstOf(a.vendor)) ? 1 : 0;
+    const pb = isPremium(firstOf(b.vendor)) ? 1 : 0;
+    if (pa !== pb) return pb - pa;
+    return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+  });
+  res.json({ data: items.slice(0, q.limit).map(serializeMenuItem) });
+}));
+
+app.get("/api/menu-items/locations", asyncHandler(async (req, res) => {
+  const menuItems = await getCollection("menuItems");
+  const rows = await menuItems
+    .aggregate([
+      { $match: { status: "approved" } },
+      { $group: { _id: "$location" } },
+      { $sort: { _id: 1 } },
+    ])
+    .toArray();
+  res.json({ data: rows.map((r) => r._id).filter((v) => typeof v === "string" && v.length > 0) });
+}));
+
+app.get("/api/menu-items/:id", optionalAuth, asyncHandler(async (req, res) => {
+  const oid = requireId(req.params.id);
+  const menuItems = await getCollection("menuItems");
+  const item = await menuItems.findOne({ _id: oid });
+  if (!item) throw new AppError(404, "NOT_FOUND", "Menu item not found.");
+  if (item.status !== "approved") {
+    const isOwner = req.user && String(item.vendorId) === req.user._id;
+    const isAdmin = req.user && req.user.role === "admin";
+    if (!isOwner && !isAdmin) {
+      // Never leak pending/rejected/inactive items to the public.
+      throw new AppError(404, "NOT_FOUND", "Menu item not found.");
+    }
+  }
+  const vendor = await findUserById(String(item.vendorId));
+  res.json({ data: serializeMenuItem({ ...item, vendor }) });
+}));
+
 // __NEXT_SECTION__
 
 // ===== 404 & CENTRAL ERROR HANDLER =====
