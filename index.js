@@ -708,12 +708,14 @@ function getJwks() {
 async function verifyAndLoadUser(token) {
   let payload;
   try {
-    payload = await jwtVerify(token, getJwks(), {
+    // jose resolves to { payload, protectedHeader } — the claims live on .payload.
+    payload = (await jwtVerify(token, getJwks(), {
       ...(AUTH_ISSUER ? { issuer: AUTH_ISSUER } : {}),
       ...(AUTH_AUDIENCE ? { audience: AUTH_AUDIENCE } : {}),
-    });
+    })).payload;
   } catch (err) {
     if (err instanceof AppError) throw err;
+    console.error("[auth] JWT verification failed:", err?.code || err?.name || err?.message);
     throw new AppError(401, "INVALID_TOKEN", "Token is invalid or expired.");
   }
   const subject = payload.sub || payload.id;
