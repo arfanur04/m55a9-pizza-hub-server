@@ -1652,6 +1652,68 @@ app.get("/api/admin/transactions", requireAuth, requireRole("admin"), asyncHandl
   res.json({ data: rows.map(serializeTransaction), meta: paginationMeta(total, page, limit) });
 }));
 
+// ===== ROUTES: DASHBOARD STATS =====
+app.get("/api/vendor/stats", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const vendorOid = requireId(req.user._id);
+  const menuItems = await getCollection("menuItems");
+  const orders = await getCollection("orders");
+  const [totalItems, pendingOrders, acceptedOrders] = await Promise.all([
+    menuItems.countDocuments({ vendorId: vendorOid }),
+    orders.countDocuments({ vendorId: vendorOid, status: "pending" }),
+    orders.countDocuments({ vendorId: vendorOid, status: "accepted" }),
+  ]);
+  const activeItems = await countActiveItems(vendorOid);
+  const [itemsByStatus, ordersByStatus, ordersOverTimeData] = await Promise.all([
+    countByField("menuItems", { vendorId: vendorOid }, "status"),
+    countByField("orders", { vendorId: vendorOid }, "status"),
+    ordersOverTime({ vendorId: vendorOid }),
+  ]);
+  res.json({
+    data: {
+      totalItems,
+      activeItems,
+      pendingOrders,
+      acceptedOrders,
+      plan: req.user.subscriptionPlan,
+      subscriptionPlan: req.user.subscriptionPlan,
+      isPremium: isPremium(req.dbUser),
+      charts: {
+        itemsByStatus,
+        ordersByStatus,
+        ordersOverTime: ordersOverTimeData,
+      },
+    },
+  });
+}));
+
+app.get("/api/customer/stats", requireAuth, requireRole("customer"), asyncHandler(async (req, res) => {
+  const customerOid = requireId(req.user._id);
+  const orders = await getCollection("orders");
+  const statuses = ["pending", "accepted", "rejected", "cancelled"];
+  const counts = {};
+  let total = 0;
+  await Promise.all(
+    statuses.map(async (status) => {
+      counts[status] = await orders.countDocuments({ customerId: customerOid, status });
+      total += counts[status];
+    })
+  );
+  const overTime = await ordersOverTime({ customerId: customerOid });
+  res.json({
+    data: {
+      total,
+      pending: counts.pending,
+      accepted: counts.accepted,
+      rejected: counts.rejected,
+      cancelled: counts.cancelled,
+      charts: {
+        byStatus: statuses.map((status) => ({ status, count: counts[status] })),
+        overTime,
+      },
+    },
+  });
+}));
+
 // __NEXT_SECTION__
 
 // ===== 404 & CENTRAL ERROR HANDLER =====
