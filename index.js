@@ -7,6 +7,7 @@ import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { z } from "zod";
 import multer from "multer";
+import Stripe from "stripe";
 
 // ===== CONFIG =====
 const PORT = process.env.PORT || 5000;
@@ -1117,6 +1118,131 @@ app.patch("/api/vendor/orders/:id/accept", requireAuth, requireRole("vendor"), a
 
 app.patch("/api/vendor/orders/:id/reject", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
   await vendorTransitionOrder(req, res, "rejected");
+}));
+
+// ===== ROUTES: VENDOR SUBSCRIPTION (Stripe checkout etc.) =====
+let stripeClient = null;
+function getStripe() {
+  const key = process.env.STRIPE_SECRET_KEY;
+  if (!key) throw configError("STRIPE_SECRET_KEY");
+  if (!stripeClient) stripeClient = new Stripe(key);
+  return stripeClient;
+}
+
+app.get("/api/vendor/subscription", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const premium = isPremium(req.dbUser);
+  const activeItemCount = await countActiveItems(req.user._id);
+  res.json({
+    data: {
+      plan: req.user.subscriptionPlan,
+      subscriptionPlan: req.user.subscriptionPlan,
+      isPremium: premium,
+      expiresAt: req.dbUser.subscriptionExpiresAt ?? null,
+      subscriptionExpiresAt: req.dbUser.subscriptionExpiresAt ?? null,
+      cancelAtPeriodEnd: Boolean(req.dbUser.cancelAtPeriodEnd),
+      activeItemCount,
+      activeItemLimit: premium ? null : FREE_ITEM_LIMIT,
+    },
+  });
+}));
+
+app.post("/api/vendor/subscription/checkout", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const priceId = process.env.STRIPE_PREMIUM_PRICE_ID;
+  if (!priceId) throw configError("STRIPE_PREMIUM_PRICE_ID");
+  if (isPremium(req.dbUser) && !req.dbUser.cancelAtPeriodEnd) {
+    throw new AppError(409, "ALREADY_PREMIUM", "You already have an active Premium subscription.");
+  }
+  const stripe = getStripe();
+  let session;
+  try {
+    session = await stripe.checkout.sessions.create({
+      mode: "subscription",
+      line_items: [{ price: priceId, quantity: 1 }],
+      success_url: `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/payment/cancel`,
+      // vendorId always comes from the authenticated DB user, never the body.
+      client_reference_id: req.user._id,
+      metadata: { vendorId: req.user._id },
+      ...(req.dbUser.stripeCustomerId
+        ? { customer: req.dbUser.stripeCustomerId }
+        : { customer_email: req.user.email }),
+    });
+  } catch (err) {
+    console.error("[stripe] checkout session failed:", err?.message || err);
+    throw new AppError(502, "STRIPE_ERROR", "Could not create a checkout session. Please try again.");
+  }
+  res.json({ data: { url: session.url, sessionId: session.id } });
+}));
+
+app.get(
+  "/api/vendor/subscription/session/:sessionId",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const stripe = getStripe();
+    let session;
+    try {
+      session = await stripe.checkout.sessions.retrieve(req.params.sessionId);
+    } catch (err) {
+      console.error("[stripe] session retrieve failed:", err?.message || err);
+      if (err?.code === "resource_missing") {
+        throw new AppError(404, "NOT_FOUND", "Checkout session not found.");
+      }
+      throw new AppError(502, "STRIPE_ERROR", "Could not retrieve the checkout session.");
+    }
+    const ownerId = session.metadata?.vendorId || session.client_reference_id;
+    if (ownerId !== req.user._id) {
+      throw new AppError(403, "FORBIDDEN", "This checkout session does not belong to you.");
+    }
+    // Read-only: Premium is activated only by the Stripe webhook.
+    res.json({
+      data: {
+        id: session.id,
+        status: session.status,
+        paymentStatus: session.payment_status,
+        payment_status: session.payment_status,
+        amount: session.amount_total != null ? session.amount_total / 100 : null,
+        amountTotal: session.amount_total ?? null,
+        currency: session.currency ?? null,
+        customerId:
+          typeof session.customer === "string" ? session.customer : session.customer?.id ?? null,
+        subscriptionId:
+          typeof session.subscription === "string"
+            ? session.subscription
+            : session.subscription?.id ?? null,
+        mode: session.mode,
+      },
+    });
+  })
+);
+
+app.post("/api/vendor/subscription/cancel", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const subscriptionId = req.dbUser.stripeSubscriptionId;
+  if (!subscriptionId) {
+    throw new AppError(409, "NO_ACTIVE_SUBSCRIPTION", "You do not have an active subscription to cancel.");
+  }
+  const stripe = getStripe();
+  try {
+    await stripe.subscriptions.update(subscriptionId, { cancel_at_period_end: true });
+  } catch (err) {
+    console.error("[stripe] subscription cancel failed:", err?.message || err);
+    throw new AppError(502, "STRIPE_ERROR", "Could not cancel the subscription. Please try again.");
+  }
+  const users = await getCollection("users");
+  await users.updateOne(
+    { _id: req.dbUser._id },
+    { $set: { cancelAtPeriodEnd: true, updatedAt: new Date() } }
+  );
+  const updated = await findUserById(req.user._id);
+  res.json({
+    data: {
+      plan: updated?.subscriptionPlan ?? "premium",
+      isPremium: isPremium(updated),
+      expiresAt: updated?.subscriptionExpiresAt ?? null,
+      cancelAtPeriodEnd: true,
+      stripeSubscriptionId: subscriptionId,
+    },
+  });
 }));
 
 // __NEXT_SECTION__
