@@ -353,7 +353,7 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 300,
+  max: 1000,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: { code: "RATE_LIMITED", message: "Too many requests, please try again later." } },
@@ -397,13 +397,6 @@ function parsePagination(query, { defaultLimit = 12, maxLimit = 50 } = {}) {
 
 function paginationMeta(total, page, limit) {
   return { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) };
-}
-
-function parseBooleanQuery(value) {
-  if (value === undefined || value === null || value === "") return undefined;
-  if (value === true || value === "true" || value === "1") return true;
-  if (value === false || value === "false" || value === "0") return false;
-  return undefined;
 }
 
 // --- Premium / plan rules ---
@@ -846,7 +839,7 @@ const menuListQuerySchema = z.object({
   vendorId: z.string().trim().optional(),
   sort: z.enum(["newest", "price_asc", "price_desc"]).default("newest"),
   page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(50).default(12),
+  limit: z.coerce.number().int().min(1).max(1000).default(12),
 });
 
 app.get("/api/menu-items", asyncHandler(async (req, res) => {
@@ -885,7 +878,7 @@ app.get("/api/menu-items", asyncHandler(async (req, res) => {
 
 app.get("/api/menu-items/featured", asyncHandler(async (req, res) => {
   const q = parseWithSchema(
-    z.object({ limit: z.coerce.number().int().min(1).max(50).default(8) }),
+    z.object({ limit: z.coerce.number().int().min(1).max(1000).default(8) }),
     req.query
   );
   const menuItems = await getCollection("menuItems");
@@ -903,7 +896,7 @@ app.get("/api/menu-items/featured", asyncHandler(async (req, res) => {
     if (pa !== pb) return pb - pa;
     return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
   });
-  res.json({ data: items.slice(0, q.limit).map(serializeMenuItem) });
+  res.json({ data: items.slice(0, Math.min(q.limit, 50)).map(serializeMenuItem) });
 }));
 
 app.get("/api/menu-items/locations", asyncHandler(async (req, res) => {
@@ -958,6 +951,11 @@ function uploadSingleImage(req, res, next) {
         new AppError(400, "VALIDATION_ERROR", "Validation failed.", { image: "Image must be at most 5 MB." })
       );
     }
+    if (err instanceof multer.MulterError) {
+      return next(
+        new AppError(400, "VALIDATION_ERROR", "Validation failed.", { image: "Invalid image upload." })
+      );
+    }
     next(err);
   });
 }
@@ -1008,7 +1006,7 @@ app.get("/api/vendor/menu-items", requireAuth, requireRole("vendor"), asyncHandl
       search: z.string().trim().max(200).optional(),
       status: z.enum(["pending", "approved", "rejected", "inactive"]).optional(),
       page: z.coerce.number().int().min(1).default(1),
-      limit: z.coerce.number().int().min(1).max(50).default(12),
+      limit: z.coerce.number().int().min(1).max(1000).default(12),
     }),
     req.query
   );
@@ -1188,7 +1186,7 @@ async function getOrderOr404(req) {
 const orderListQuerySchema = z.object({
   status: z.enum(["pending", "accepted", "rejected", "cancelled"]).optional(),
   page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(50).default(12),
+  limit: z.coerce.number().int().min(1).max(1000).default(12),
 });
 
 app.post("/api/orders", requireAuth, asyncHandler(async (req, res) => {
@@ -1503,7 +1501,7 @@ const adminUsersQuerySchema = z.object({
   role: z.enum(["vendor", "customer", "admin"]).optional(),
   isBlocked: z.enum(["true", "false"]).optional(),
   page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(50).default(12),
+  limit: z.coerce.number().int().min(1).max(1000).default(12),
 });
 
 app.get("/api/admin/users", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
@@ -1572,7 +1570,7 @@ const adminMenuItemsQuerySchema = z.object({
   status: z.enum(["pending", "approved", "rejected", "inactive"]).optional(),
   category: z.enum(CATEGORY_SLUGS, { message: "Invalid category." }).optional(),
   page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(50).default(12),
+  limit: z.coerce.number().int().min(1).max(1000).default(12),
 });
 
 app.get("/api/admin/menu-items", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
@@ -1626,7 +1624,7 @@ const adminTransactionsQuerySchema = z.object({
   status: z.enum(["paid", "failed", "refunded"]).optional(),
   search: z.string().trim().max(200).optional(),
   page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(50).default(12),
+  limit: z.coerce.number().int().min(1).max(1000).default(12),
 });
 
 app.get("/api/admin/transactions", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
@@ -1716,7 +1714,7 @@ app.get("/api/customer/stats", requireAuth, requireRole("customer"), asyncHandle
   });
 }));
 
-// __NEXT_SECTION__
+// ===== END OF ROUTES =====
 
 // ===== 404 & CENTRAL ERROR HANDLER =====
 app.use((req, res) => {
