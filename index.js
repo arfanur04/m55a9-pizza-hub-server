@@ -6,6 +6,7 @@ import rateLimit from "express-rate-limit";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { z } from "zod";
+import multer from "multer";
 
 // ===== CONFIG =====
 const PORT = process.env.PORT || 5000;
@@ -722,6 +723,57 @@ app.get("/api/menu-items/:id", optionalAuth, asyncHandler(async (req, res) => {
   }
   const vendor = await findUserById(String(item.vendorId));
   res.json({ data: serializeMenuItem({ ...item, vendor }) });
+}));
+
+// ===== ROUTES: IMAGE UPLOAD (ImgBB) =====
+const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const imageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter(req, file, cb) {
+    if (ALLOWED_IMAGE_TYPES.includes(file.mimetype)) return cb(null, true);
+    cb(
+      new AppError(400, "VALIDATION_ERROR", "Validation failed.", {
+        image: "Only JPEG, PNG or WebP images are allowed.",
+      })
+    );
+  },
+});
+
+function uploadSingleImage(req, res, next) {
+  imageUpload.single("image")(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+      return next(
+        new AppError(400, "VALIDATION_ERROR", "Validation failed.", { image: "Image must be at most 5 MB." })
+      );
+    }
+    next(err);
+  });
+}
+
+app.post("/api/upload", requireAuth, uploadSingleImage, asyncHandler(async (req, res) => {
+  if (!req.file) {
+    throw new AppError(400, "VALIDATION_ERROR", "Validation failed.", { image: "Image file is required." });
+  }
+  const apiKey = process.env.IMGBB_API_KEY;
+  if (!apiKey) {
+    throw new AppError(502, "UPLOAD_FAILED", "Image upload is not configured. Please try again later.");
+  }
+  let result;
+  try {
+    const form = new FormData();
+    form.append("image", req.file.buffer.toString("base64"));
+    const upstream = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`, {
+      method: "POST",
+      body: form,
+    });
+    result = await upstream.json().catch(() => null);
+    if (!upstream.ok || !result?.data?.url) throw new Error("ImgBB upload failed");
+  } catch {
+    throw new AppError(502, "UPLOAD_FAILED", "Image upload failed. Please try again.");
+  }
+  res.json({ data: { url: result.data.url } });
 }));
 
 // __NEXT_SECTION__
