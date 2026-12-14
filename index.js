@@ -776,6 +776,142 @@ app.post("/api/upload", requireAuth, uploadSingleImage, asyncHandler(async (req,
   res.json({ data: { url: result.data.url } });
 }));
 
+// ===== ROUTES: VENDOR MENU ITEMS =====
+async function getOwnedMenuItem(req) {
+  const oid = requireId(req.params.id);
+  const menuItems = await getCollection("menuItems");
+  const item = await menuItems.findOne({ _id: oid });
+  if (!item) throw new AppError(404, "NOT_FOUND", "Menu item not found.");
+  if (String(item.vendorId) !== req.user._id) {
+    throw new AppError(403, "FORBIDDEN", "You do not own this menu item.");
+  }
+  return item;
+}
+
+function serializeOwnMenuItem(req, item) {
+  return serializeMenuItem({ ...item, vendor: req.dbUser });
+}
+
+app.get("/api/vendor/menu-items", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const q = parseWithSchema(
+    z.object({
+      search: z.string().trim().max(200).optional(),
+      status: z.enum(["pending", "approved", "rejected", "inactive"]).optional(),
+      page: z.coerce.number().int().min(1).default(1),
+      limit: z.coerce.number().int().min(1).max(50).default(12),
+    }),
+    req.query
+  );
+  const filter = { vendorId: requireId(req.user._id) };
+  if (q.status) filter.status = q.status;
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: "i" };
+    filter.$or = [{ itemName: rx }, { description: rx }, { location: rx }];
+  }
+  const { page, limit, skip } = parsePagination({ page: q.page, limit: q.limit });
+  const menuItems = await getCollection("menuItems");
+  const total = await menuItems.countDocuments(filter);
+  const items = await menuItems.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray();
+  res.json({
+    data: items.map((i) => serializeOwnMenuItem(req, i)),
+    meta: paginationMeta(total, page, limit),
+  });
+}));
+
+app.get("/api/vendor/menu-items/:id", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const item = await getOwnedMenuItem(req);
+  res.json({ data: serializeOwnMenuItem(req, item) });
+}));
+
+app.post("/api/vendor/menu-items", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const parsed = parseWithSchema(menuItemCreateSchema, req.body || {});
+  const vendorOid = requireId(req.user._id);
+  await assertPlanLimit(vendorOid, req.dbUser);
+  const now = new Date();
+  const doc = {
+    vendorId: vendorOid,
+    itemName: parsed.itemName,
+    category: parsed.category,
+    description: parsed.description,
+    price: parsed.price,
+    location: parsed.location,
+    images: parsed.images,
+    status: "pending",
+    createdAt: now,
+    updatedAt: now,
+  };
+  const menuItems = await getCollection("menuItems");
+  const { insertedId } = await menuItems.insertOne(doc);
+  const created = await menuItems.findOne({ _id: insertedId });
+  res.status(201).json({ data: serializeOwnMenuItem(req, created) });
+}));
+
+app.patch("/api/vendor/menu-items/:id", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const parsed = parseWithSchema(menuItemUpdateSchema, req.body || {});
+  const item = await getOwnedMenuItem(req);
+  if (Object.keys(parsed).length === 0) {
+    return res.json({ data: serializeOwnMenuItem(req, item) });
+  }
+  const updates = { ...parsed, updatedAt: new Date() };
+  if (item.status === "rejected") {
+    // Resubmitting a rejected item sends it back to pending, plan limit applies.
+    await assertPlanLimit(requireId(req.user._id), req.dbUser);
+    updates.status = "pending";
+  }
+  const menuItems = await getCollection("menuItems");
+  await menuItems.updateOne({ _id: item._id }, { $set: updates });
+  const updated = await menuItems.findOne({ _id: item._id });
+  res.json({ data: serializeOwnMenuItem(req, updated) });
+}));
+
+app.patch(
+  "/api/vendor/menu-items/:id/availability",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const { available } = parseWithSchema(availabilitySchema, req.body || {});
+    const item = await getOwnedMenuItem(req);
+    const menuItems = await getCollection("menuItems");
+    if (available) {
+      if (item.status === "approved") return res.json({ data: serializeOwnMenuItem(req, item) });
+      if (item.status !== "inactive") {
+        throw new AppError(409, "INVALID_STATE", "Only an inactive item can be made available.");
+      }
+      await assertPlanLimit(requireId(req.user._id), req.dbUser);
+      await menuItems.updateOne(
+        { _id: item._id },
+        { $set: { status: "approved", updatedAt: new Date() } }
+      );
+    } else {
+      if (item.status === "inactive") return res.json({ data: serializeOwnMenuItem(req, item) });
+      if (item.status !== "approved") {
+        throw new AppError(409, "INVALID_STATE", "Only an approved item can be made unavailable.");
+      }
+      await menuItems.updateOne(
+        { _id: item._id },
+        { $set: { status: "inactive", updatedAt: new Date() } }
+      );
+    }
+    const updated = await menuItems.findOne({ _id: item._id });
+    res.json({ data: serializeOwnMenuItem(req, updated) });
+  })
+);
+
+app.delete("/api/vendor/menu-items/:id", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const item = await getOwnedMenuItem(req);
+  const orders = await getCollection("orders");
+  const activeOrders = await orders.countDocuments({
+    itemId: item._id,
+    status: { $in: ["pending", "accepted"] },
+  });
+  if (activeOrders > 0) {
+    throw new AppError(409, "HAS_ACTIVE_ORDERS", "This item has active orders and cannot be deleted.");
+  }
+  const menuItems = await getCollection("menuItems");
+  await menuItems.deleteOne({ _id: item._id });
+  res.json({ data: { _id: String(item._id), deleted: true } });
+}));
+
 // __NEXT_SECTION__
 
 // ===== 404 & CENTRAL ERROR HANDLER =====
