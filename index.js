@@ -1452,6 +1452,206 @@ app.post("/api/vendor/subscription/cancel", requireAuth, requireRole("vendor"), 
   });
 }));
 
+// ===== ROUTES: ADMIN =====
+app.get("/api/admin/stats", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  const users = await getCollection("users");
+  const menuItems = await getCollection("menuItems");
+  const transactions = await getCollection("transactions");
+  const [totalUsers, totalVendors, totalCustomers, totalMenuItems, pendingMenuItems, totalTransactions] =
+    await Promise.all([
+      users.countDocuments({}),
+      users.countDocuments({ role: "vendor" }),
+      users.countDocuments({ role: "customer" }),
+      menuItems.countDocuments({}),
+      menuItems.countDocuments({ status: "pending" }),
+      transactions.countDocuments({}),
+    ]);
+  const [usersByRole, itemsByStatus] = await Promise.all([
+    countByField("users", {}, "role"),
+    countByField("menuItems", {}, "status"),
+  ]);
+  const revenueByMonth = await transactions
+    .aggregate([
+      { $match: { status: "paid" } },
+      {
+        $group: {
+          _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } },
+          amount: { $sum: "$amount" },
+        },
+      },
+      { $sort: { _id: 1 } },
+    ])
+    .toArray()
+    .then((rows) => rows.filter((r) => r._id).map((r) => ({ month: r._id, amount: r.amount })));
+  res.json({
+    data: {
+      totalUsers,
+      totalVendors,
+      totalCustomers,
+      totalMenuItems,
+      pendingMenuItems,
+      totalTransactions,
+      charts: { usersByRole, itemsByStatus, revenueByMonth },
+    },
+  });
+}));
+
+const adminUsersQuerySchema = z.object({
+  search: z.string().trim().max(200).optional(),
+  role: z.enum(["vendor", "customer", "admin"]).optional(),
+  isBlocked: z.enum(["true", "false"]).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
+});
+
+app.get("/api/admin/users", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  const q = parseWithSchema(adminUsersQuerySchema, req.query);
+  const filter = {};
+  if (q.role) filter.role = q.role;
+  if (q.isBlocked !== undefined) filter.isBlocked = q.isBlocked === "true";
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: "i" };
+    filter.$or = [{ name: rx }, { email: rx }];
+  }
+  const { page, limit, skip } = parsePagination({ page: q.page, limit: q.limit });
+  const users = await getCollection("users");
+  const total = await users.countDocuments(filter);
+  const rows = await users.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit).toArray();
+  res.json({ data: rows.map(sanitizeUser), meta: paginationMeta(total, page, limit) });
+}));
+
+app.get("/api/admin/users/:id", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  requireId(req.params.id);
+  const user = await findUserById(req.params.id);
+  if (!user) throw new AppError(404, "NOT_FOUND", "User not found.");
+  const oid = toId(user._id);
+  const menuItems = await getCollection("menuItems");
+  const orders = await getCollection("orders");
+  const [menuItemCount, orderCount] = await Promise.all([
+    menuItems.countDocuments({ vendorId: oid }),
+    orders.countDocuments({ $or: [{ customerId: oid }, { vendorId: oid }] }),
+  ]);
+  res.json({
+    data: {
+      ...sanitizeUser(user),
+      counts: { menuItems: menuItemCount, orders: orderCount },
+      menuItemCount,
+      orderCount,
+    },
+  });
+}));
+
+async function setUserBlocked(req, res, blocked) {
+  requireId(req.params.id);
+  if (String(req.params.id) === req.user._id) {
+    throw new AppError(403, "FORBIDDEN", "You cannot block yourself.");
+  }
+  const target = await findUserById(req.params.id);
+  if (!target) throw new AppError(404, "NOT_FOUND", "User not found.");
+  if (target.role === "admin") {
+    throw new AppError(403, "FORBIDDEN", "Admins cannot be blocked or unblocked.");
+  }
+  const users = await getCollection("users");
+  await users.updateOne({ _id: target._id }, { $set: { isBlocked: blocked, updatedAt: new Date() } });
+  const updated = await findUserById(req.params.id);
+  res.json({ data: sanitizeUser(updated) });
+}
+
+app.patch("/api/admin/users/:id/block", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  await setUserBlocked(req, res, true);
+}));
+
+app.patch("/api/admin/users/:id/unblock", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  await setUserBlocked(req, res, false);
+}));
+
+const adminMenuItemsQuerySchema = z.object({
+  search: z.string().trim().max(200).optional(),
+  status: z.enum(["pending", "approved", "rejected", "inactive"]).optional(),
+  category: z.enum(CATEGORY_SLUGS, { message: "Invalid category." }).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
+});
+
+app.get("/api/admin/menu-items", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  const q = parseWithSchema(adminMenuItemsQuerySchema, req.query);
+  const filter = {};
+  if (q.status) filter.status = q.status;
+  if (q.category) filter.category = q.category;
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: "i" };
+    filter.$or = [{ itemName: rx }, { description: rx }, { location: rx }];
+  }
+  const { page, limit, skip } = parsePagination({ page: q.page, limit: q.limit });
+  const menuItems = await getCollection("menuItems");
+  const total = await menuItems.countDocuments(filter);
+  const rows = await menuItems
+    .aggregate([{ $match: filter }, menuVendorLookup(), { $sort: { createdAt: -1 } }, { $skip: skip }, { $limit: limit }])
+    .toArray();
+  res.json({ data: rows.map(serializeMenuItem), meta: paginationMeta(total, page, limit) });
+}));
+
+app.patch("/api/admin/menu-items/:id/status", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  const { status } = parseWithSchema(adminMenuStatusSchema, req.body || {});
+  const oid = requireId(req.params.id);
+  const menuItems = await getCollection("menuItems");
+  const item = await menuItems.findOne({ _id: oid });
+  if (!item) throw new AppError(404, "NOT_FOUND", "Menu item not found.");
+  await menuItems.updateOne({ _id: oid }, { $set: { status, updatedAt: new Date() } });
+  const updated = await menuItems.findOne({ _id: oid });
+  const vendor = await findUserById(String(updated.vendorId));
+  res.json({ data: serializeMenuItem({ ...updated, vendor }) });
+}));
+
+app.delete("/api/admin/menu-items/:id", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  const oid = requireId(req.params.id);
+  const menuItems = await getCollection("menuItems");
+  const item = await menuItems.findOne({ _id: oid });
+  if (!item) throw new AppError(404, "NOT_FOUND", "Menu item not found.");
+  const orders = await getCollection("orders");
+  const activeOrders = await orders.countDocuments({
+    itemId: oid,
+    status: { $in: ["pending", "accepted"] },
+  });
+  if (activeOrders > 0) {
+    throw new AppError(409, "HAS_ACTIVE_ORDERS", "This item has active orders and cannot be deleted.");
+  }
+  await menuItems.deleteOne({ _id: oid });
+  res.json({ data: { _id: String(oid), deleted: true } });
+}));
+
+const adminTransactionsQuerySchema = z.object({
+  status: z.enum(["paid", "failed", "refunded"]).optional(),
+  search: z.string().trim().max(200).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
+});
+
+app.get("/api/admin/transactions", requireAuth, requireRole("admin"), asyncHandler(async (req, res) => {
+  const q = parseWithSchema(adminTransactionsQuerySchema, req.query);
+  const { page, limit, skip } = parsePagination({ page: q.page, limit: q.limit });
+  const match = {};
+  if (q.status) match.status = q.status;
+  const lookup = lookupByIdString("users", "$vendorId", "vendor", {
+    _id: 1,
+    name: 1,
+    email: 1,
+    businessName: 1,
+  });
+  const stages = [{ $match: match }, lookup];
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: "i" };
+    stages.push({ $match: { $or: [{ "vendor.name": rx }, { "vendor.email": rx }] } });
+  }
+  const transactions = await getCollection("transactions");
+  const countRows = await transactions.aggregate([...stages, { $count: "total" }]).toArray();
+  const total = countRows[0]?.total || 0;
+  const rows = await transactions
+    .aggregate([...stages, { $sort: { createdAt: -1 } }, { $skip: skip }, { $limit: limit }])
+    .toArray();
+  res.json({ data: rows.map(serializeTransaction), meta: paginationMeta(total, page, limit) });
+}));
+
 // __NEXT_SECTION__
 
 // ===== 404 & CENTRAL ERROR HANDLER =====
