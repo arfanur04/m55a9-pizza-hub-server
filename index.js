@@ -190,52 +190,63 @@ async function insertTransactionIdempotent(doc) {
   }
 }
 
+// Activate Premium from a checkout session Stripe itself reports as paid.
+// Used by the webhook (primary) and by the session-reconciliation fallback in
+// GET /session/:sessionId (secondary, for local dev where Stripe cannot reach
+// localhost to deliver webhooks). Idempotent: transactions are keyed by
+// stripeSessionId, so webhook + reconciliation cannot double-record.
+async function activatePremiumFromCheckoutSession(obj) {
+  if (!obj || obj.payment_status !== "paid") return null;
+  const vendorId = obj.metadata?.vendorId || obj.client_reference_id;
+  if (!vendorId) return null;
+  const user = await findUserById(vendorId);
+  if (!user) return null;
+  const stripe = getStripe();
+  const subscriptionId = stripeIdValue(obj.subscription);
+  const customerId = stripeIdValue(obj.customer);
+  let periodEnd = null;
+  if (subscriptionId) {
+    try {
+      periodEnd = subscriptionPeriodEnd(await stripe.subscriptions.retrieve(subscriptionId));
+    } catch (err) {
+      console.error("[stripe] could not retrieve subscription:", err?.message || err);
+    }
+  }
+  if (!periodEnd) periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+  const users = await getCollection("users");
+  await users.updateOne(
+    { _id: user._id },
+    {
+      $set: {
+        subscriptionPlan: "premium",
+        subscriptionExpiresAt: periodEnd,
+        stripeCustomerId: customerId || user.stripeCustomerId || null,
+        stripeSubscriptionId: subscriptionId || user.stripeSubscriptionId || null,
+        cancelAtPeriodEnd: false,
+        updatedAt: new Date(),
+      },
+    }
+  );
+  await insertTransactionIdempotent({
+    vendorId: user._id,
+    plan: "premium",
+    amount: obj.amount_total != null ? obj.amount_total / 100 : 0,
+    currency: obj.currency || "usd",
+    stripeSessionId: obj.id,
+    stripeSubscriptionId: subscriptionId,
+    stripeInvoiceId: stripeIdValue(obj.invoice),
+    status: "paid",
+    createdAt: new Date(),
+  });
+  return user;
+}
+
 async function handleStripeEvent(event) {
   const stripe = getStripe();
   const obj = event.data?.object || {};
 
   if (event.type === "checkout.session.completed") {
-    if (obj.payment_status !== "paid") return;
-    const vendorId = obj.metadata?.vendorId || obj.client_reference_id;
-    if (!vendorId) return;
-    const user = await findUserById(vendorId);
-    if (!user) return;
-    const subscriptionId = stripeIdValue(obj.subscription);
-    const customerId = stripeIdValue(obj.customer);
-    let periodEnd = null;
-    if (subscriptionId) {
-      try {
-        periodEnd = subscriptionPeriodEnd(await stripe.subscriptions.retrieve(subscriptionId));
-      } catch (err) {
-        console.error("[stripe] could not retrieve subscription:", err?.message || err);
-      }
-    }
-    if (!periodEnd) periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    const users = await getCollection("users");
-    await users.updateOne(
-      { _id: user._id },
-      {
-        $set: {
-          subscriptionPlan: "premium",
-          subscriptionExpiresAt: periodEnd,
-          stripeCustomerId: customerId || user.stripeCustomerId || null,
-          stripeSubscriptionId: subscriptionId || user.stripeSubscriptionId || null,
-          cancelAtPeriodEnd: false,
-          updatedAt: new Date(),
-        },
-      }
-    );
-    await insertTransactionIdempotent({
-      vendorId: user._id,
-      plan: "premium",
-      amount: obj.amount_total != null ? obj.amount_total / 100 : 0,
-      currency: obj.currency || "usd",
-      stripeSessionId: obj.id,
-      stripeSubscriptionId: subscriptionId,
-      stripeInvoiceId: stripeIdValue(obj.invoice),
-      status: "paid",
-      createdAt: new Date(),
-    });
+    await activatePremiumFromCheckoutSession(obj);
     return;
   }
 
@@ -1401,10 +1412,24 @@ app.get(
     if (ownerId !== req.user._id) {
       throw new AppError(403, "FORBIDDEN", "This checkout session does not belong to you.");
     }
-    // Read-only: Premium is activated only by the Stripe webhook.
+    // Reconciliation fallback: the webhook is still primary (renewals,
+    // cancellations, deletions), but it cannot reach a localhost server, so a
+    // paid checkout would never activate Premium in local dev. Here the
+    // session is re-retrieved directly from Stripe above (never trusting the
+    // redirect), ownership is checked, and only a Stripe-reported "paid"
+    // session activates Premium — via the same idempotent helper the webhook
+    // uses, so a late webhook delivery cannot double-record the transaction.
+    if (session.payment_status === "paid") {
+      try {
+        await activatePremiumFromCheckoutSession(session);
+      } catch (err) {
+        console.error("[stripe] session reconciliation failed:", err?.message || err);
+      }
+    }
     res.json({
       data: {
         id: session.id,
+        plan: session.payment_status === "paid" ? "premium" : null,
         status: session.status,
         paymentStatus: session.payment_status,
         payment_status: session.payment_status,
