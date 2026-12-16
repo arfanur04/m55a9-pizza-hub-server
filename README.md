@@ -4,9 +4,10 @@ Backend for **PizzaHub — Pizza Ordering & Delivery Platform** (Assignment 9, C
 
 Better Auth itself lives on the client and uses the **same MongoDB database** (`users`, `session`, `account`, `verification`, `jwks` collections). This server only reads `users` and owns four business collections: `menuItems`, `orders`, and `transactions` (plus read-only access to `users`).
 
-- **Live API:** _placeholder — https://your-pizzahub-server.vercel.app_
-- **Client repo:** _placeholder — https://github.com/your-org/pizzahub-client_
-- **Server repo:** _placeholder — https://github.com/your-org/pizzahub-server_
+- **Live Client API:**  — <https://m55a9-pizza-hub-client.vercel.app>
+- **Live Server API:**  — <https://m55a9-pizza-hub-server.vercel.app>
+- **Client repo:**  — <https://github.com/arfanur04/m55a9-pizza-hub-client>
+- **Server repo:**  — <https://github.com/arfanur04/m55a9-pizza-hub-server>
 
 ## Important features
 
@@ -24,7 +25,7 @@ Better Auth itself lives on the client and uses the **same MongoDB database** (`
 ## Tech stack
 
 | Package | Purpose |
-|---|---|
+| --- | --- |
 | `express` | HTTP server / routing |
 | `mongodb` | Official MongoDB driver (no Mongoose) |
 | `jose` | Remote JWKS fetching + JWT verification |
@@ -66,7 +67,7 @@ Deploy to Vercel: import the repo, set the same environment variables in the Ver
 Names only (see `.env.example` for the template). Secrets live only in `.env` (git-ignored) / the host's env settings — never commit them.
 
 | Name | Meaning |
-|---|---|
+| --- | --- |
 | `PORT` | Local listen port (default `5000`) |
 | `NODE_ENV` | e.g. `development` / `production` |
 | `MONGODB_URI` | MongoDB connection string (shared with the Better Auth client) |
@@ -85,7 +86,7 @@ On startup the server logs a clear `[config] Missing required environment variab
 ## Database collections
 
 | Collection | Fields |
-|---|---|
+| --- | --- |
 | `users` (owned by Better Auth) | `name, email, image, role (vendor/customer/admin), isBlocked, businessName, subscriptionPlan (free/premium), subscriptionExpiresAt` + server-managed `stripeCustomerId, stripeSubscriptionId, cancelAtPeriodEnd` |
 | `menuItems` | `vendorId, itemName, category, description, price, location, images[], status (pending/approved/rejected/inactive), createdAt, updatedAt` |
 | `orders` | `itemId, vendorId, customerId, deliveryDate ("YYYY-MM-DD"), deliveryAddress, message, status (pending/accepted/rejected/cancelled), statusHistory[{status, at}], createdAt, updatedAt` |
@@ -107,7 +108,7 @@ Menu categories (slug → label): `classic` Classic Pizzas · `vegetarian` Veget
 ### Public
 
 | Method & path | Notes |
-|---|---|
+| --- | --- |
 | `GET /` | Small JSON status `{ ok: true, name, status }` |
 | `GET /api/health` | `{ ok: true }` |
 | `GET /api/categories` | The 6 categories with `{ slug, label, count }` (count of approved items) |
@@ -121,7 +122,7 @@ MenuItem (public) shape: `{ _id, vendorId, itemName, category, description, pric
 ### Any authenticated user
 
 | Method & path | Notes |
-|---|---|
+| --- | --- |
 | `GET /api/me` | Current DB user (safe fields: `role`, `isBlocked`, `subscriptionPlan`, `subscriptionExpiresAt`, `businessName`, …) |
 | `PATCH /api/me` | Whitelist only: `name`, `image`, `businessName` (vendors). `role`/`isBlocked`/`subscriptionPlan`/`email` are stripped |
 | `POST /api/upload` | `multipart/form-data` field `image`, ≤ 5 MB, JPEG/PNG/WebP → `{ data: { url } }` (ImgBB); failure → 502 `UPLOAD_FAILED` |
@@ -129,7 +130,7 @@ MenuItem (public) shape: `{ _id, vendorId, itemName, category, description, pric
 ### Customer (`role = customer`)
 
 | Method & path | Notes |
-|---|---|
+| --- | --- |
 | `POST /api/orders` | Body `{ itemId, deliveryDate, deliveryAddress, message? }` → 201 Order. Vendor → 403 `VENDORS_CANNOT_ORDER`, admin → 403, own item → 403, non-approved item → 404, past date → 400, duplicate active order → 409 `DUPLICATE_ORDER` |
 | `GET /api/orders/mine` | Own orders, newest first; optional `status`, pagination |
 | `GET /api/orders/:id` | Own order only (admin may also read); otherwise 403 |
@@ -139,7 +140,7 @@ MenuItem (public) shape: `{ _id, vendorId, itemName, category, description, pric
 ### Vendor (`role = vendor`)
 
 | Method & path | Notes |
-|---|---|
+| --- | --- |
 | `GET /api/vendor/stats` | `{ totalItems, activeItems, pendingOrders, acceptedOrders, plan, isPremium, charts: { itemsByStatus, ordersByStatus, ordersOverTime } }` |
 | `GET /api/vendor/menu-items` | Own items, any status; `search`, `status`, pagination |
 | `GET /api/vendor/menu-items/:id` | Own item only |
@@ -159,7 +160,7 @@ MenuItem (public) shape: `{ _id, vendorId, itemName, category, description, pric
 ### Admin (`role = admin`)
 
 | Method & path | Notes |
-|---|---|
+| --- | --- |
 | `GET /api/admin/stats` | `{ totalUsers, totalVendors, totalCustomers, totalMenuItems, pendingMenuItems, totalTransactions, charts: { usersByRole, itemsByStatus, revenueByMonth } }` |
 | `GET /api/admin/users` | `search` (name/email), `role`, `isBlocked`, pagination |
 | `GET /api/admin/users/:id` | User details + item/order counts |
@@ -189,7 +190,7 @@ Transaction shape: `{ _id, vendor: { _id, name, email, businessName }, plan, amo
 Query parameters (all optional, combined with AND):
 
 | Param | Behaviour |
-|---|---|
+| --- | --- |
 | `search` | Case-insensitive substring match on `itemName`, `description`, `location` (regex-escaped via `escapeRegex`, so `C++`/`(Large)` can't break or inject the query) |
 | `category` | Category slug (`classic`, `vegetarian`, `meat-lovers`, `specialty`, `sides`, `beverages-desserts`); invalid slug → 400 |
 | `location` | Case-insensitive exact location (fills the filter dropdown from `GET /api/menu-items/locations`) |
@@ -254,7 +255,7 @@ Authorization: Bearer <jwt>
 **401 vs 403 cases**
 
 | Case | Result |
-|---|---|
+| --- | --- |
 | No `Authorization` header / not a Bearer token | 401 `UNAUTHORIZED` |
 | Bad signature, expired token, wrong issuer/audience, malformed JWT | 401 `INVALID_TOKEN` |
 | Valid token but user row not found in `users` | 403 `USER_NOT_FOUND` |
