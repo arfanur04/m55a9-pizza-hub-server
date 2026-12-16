@@ -20,7 +20,7 @@ Better Auth itself lives on the client and uses the **same MongoDB database** (`
 - **ImgBB image uploads** (`POST /api/upload`, ≤ 5 MB, JPEG/PNG/WebP) via `multer` memory storage; the API key never reaches the client.
 - **Admin surface**: platform stats + revenue charts, user search/filter/block (admins can't be blocked, nobody can block themselves), menu-item review, read-only transactions.
 - **Hardening**: `helmet`, CORS locked to the client origin, rate limiting on `/api`, 1 MB JSON body limit, Zod validation on every body/query (`400 VALIDATION_ERROR` with per-field details), consistent error JSON `{ error: { code, message, details? } }`, central error handler (no stack traces leaked), JSON 404 handler, `asyncHandler` everywhere (no unhandled rejections).
-- **Serverless-ready**: cached Mongo client promise at module level, `export default app`, `app.listen()` only when `VERCEL` is unset, `vercel.json` rewrites every path to `index.js`. `GET /` returns a small JSON status and `GET /api/health` returns `{ ok: true }` even before env vars are configured.
+- **Serverless-ready**: cached Mongo client promise at module level, `export default app`, `app.listen()` only when `VERCEL` is unset. Vercel auto-detects the root `index.js` Express entry and runs it as a single Function, preserving the original `/api/*` path. There is intentionally **no `vercel.json` rewrite** — a rewrite to `/index.js` makes Express receive `/index.js` instead of `/api/...`, so every `/api/*` route 404s while `/` still works. `GET /` returns a small JSON status and `GET /api/health` returns `{ ok: true }` even before env vars are configured.
 
 ## Tech stack
 
@@ -60,7 +60,7 @@ curl http://localhost:5000/api/health
 # {"ok":true}
 ```
 
-Deploy to Vercel: import the repo, set the same environment variables in the Vercel dashboard, done — `vercel.json` routes all paths to `index.js`.
+Deploy to Vercel: import the repo (Framework Preset: Express — auto-detected from the root `index.js`; Root Directory: repo root; no build command / output directory needed), set the same environment variables in the Vercel dashboard **for the Production environment**, then redeploy — env changes only apply to new deployments. Do not add a rewrite to `/index.js` (see "Serverless-ready" above). Verify with `GET /api/health` → `{"ok":true}` and `GET /api/menu-items` on the deployment URL.
 
 ## Environment variables
 
