@@ -17,7 +17,7 @@ Better Auth itself lives on the client and uses the **same MongoDB database** (`
 - **Vendor plan limits**: free vendors get at most **3 active items** (`pending` + `approved`); Premium is unlimited. Premium expiry/cancellation lazily (or via webhook) downgrades a vendor, keeping the 3 oldest active items and setting the rest `inactive`.
 - **Orders** with duplicate-active-order protection (same customer + item + date), strict state transitions (`pending → accepted/rejected/cancelled`) recorded in `statusHistory`, and `$lookup`-populated responses.
 - **Stripe subscriptions (vendors only)** — Checkout in `subscription` mode; Premium is activated **only** by the verified webhook (`checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`), never by the frontend redirect. Transactions are append-only and written solely by the webhook.
-- **ImgBB image uploads** (`POST /api/upload`, ≤ 5 MB, JPEG/PNG/WebP) via `multer` memory storage; the API key never reaches the client.
+- **ImgBB image uploads** (`POST /api/upload`, ≤ 4 MB, JPEG/PNG/WebP) via `multer` memory storage; the API key never reaches the client. If ImgBB fails, the server logs the failure and falls back to Catbox so uploads keep working.
 - **Admin surface**: platform stats + revenue charts, user search/filter/block (admins can't be blocked, nobody can block themselves), menu-item review, read-only transactions.
 - **Hardening**: `helmet`, CORS locked to the client origin, rate limiting on `/api`, 1 MB JSON body limit, Zod validation on every body/query (`400 VALIDATION_ERROR` with per-field details), consistent error JSON `{ error: { code, message, details? } }`, central error handler (no stack traces leaked), JSON 404 handler, `asyncHandler` everywhere (no unhandled rejections).
 - **Serverless-ready**: cached Mongo client promise at module level, `export default app`, `app.listen()` only when `VERCEL` is unset. Vercel auto-detects the root `index.js` Express entry and runs it as a single Function, preserving the original `/api/*` path. There is intentionally **no `vercel.json` rewrite** — a rewrite to `/index.js` makes Express receive `/index.js` instead of `/api/...`, so every `/api/*` route 404s while `/` still works. `GET /` returns a small JSON status and `GET /api/health` returns `{ ok: true }` even before env vars are configured.
@@ -125,7 +125,7 @@ MenuItem (public) shape: `{ _id, vendorId, itemName, category, description, pric
 | --- | --- |
 | `GET /api/me` | Current DB user (safe fields: `role`, `isBlocked`, `subscriptionPlan`, `subscriptionExpiresAt`, `businessName`, …) |
 | `PATCH /api/me` | Whitelist only: `name`, `image`, `businessName` (vendors). `role`/`isBlocked`/`subscriptionPlan`/`email` are stripped |
-| `POST /api/upload` | `multipart/form-data` field `image`, ≤ 5 MB, JPEG/PNG/WebP → `{ data: { url } }` (ImgBB); failure → 502 `UPLOAD_FAILED` |
+| `POST /api/upload` | `multipart/form-data` field `image`, ≤ 4 MB, JPEG/PNG/WebP → `{ data: { url } }` (ImgBB, Catbox fallback); failure → 502 `UPLOAD_FAILED` |
 
 ### Customer (`role = customer`)
 

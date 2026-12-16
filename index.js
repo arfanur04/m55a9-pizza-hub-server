@@ -939,11 +939,14 @@ app.get("/api/menu-items/:id", optionalAuth, asyncHandler(async (req, res) => {
   res.json({ data: serializeMenuItem({ ...item, vendor }) });
 }));
 
-// ===== ROUTES: IMAGE UPLOAD (ImgBB) =====
+// ===== ROUTES: IMAGE UPLOAD (ImgBB, Catbox fallback) =====
 const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+// 4 MB stays safely under Vercel's ~4.5 MB serverless request-body limit.
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const UPLOAD_TIMEOUT_MS = 20000;
 const imageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: { fileSize: MAX_IMAGE_BYTES },
   fileFilter(req, file, cb) {
     if (ALLOWED_IMAGE_TYPES.includes(file.mimetype)) return cb(null, true);
     cb(
@@ -959,7 +962,7 @@ function uploadSingleImage(req, res, next) {
     if (!err) return next();
     if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
       return next(
-        new AppError(400, "VALIDATION_ERROR", "Validation failed.", { image: "Image must be at most 5 MB." })
+        new AppError(400, "VALIDATION_ERROR", "Validation failed.", { image: "Image must be at most 4 MB." })
       );
     }
     if (err instanceof multer.MulterError) {
@@ -971,28 +974,66 @@ function uploadSingleImage(req, res, next) {
   });
 }
 
+async function uploadToImgBB(req) {
+  const apiKey = process.env.IMGBB_API_KEY;
+  if (!apiKey) throw new Error("IMGBB_API_KEY is not configured");
+  const form = new FormData();
+  form.append(
+    "image",
+    new Blob([req.file.buffer], { type: req.file.mimetype }),
+    req.file.originalname || "image"
+  );
+  const upstream = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`, {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+  });
+  const result = await upstream.json().catch(() => null);
+  if (!upstream.ok || !result?.data?.url) {
+    throw new Error(`ImgBB upload failed with status ${upstream.status}`);
+  }
+  return result.data.url;
+}
+
+// Fallback used only when ImgBB is unreachable/failing (e.g. its API hangs
+// and returns a 503 maintenance page): keep uploads working via Catbox.
+async function uploadToCatbox(req) {
+  const form = new FormData();
+  form.append("reqtype", "fileupload");
+  form.append(
+    "fileToUpload",
+    new Blob([req.file.buffer], { type: req.file.mimetype }),
+    req.file.originalname || "image"
+  );
+  const upstream = await fetch("https://catbox.moe/user/api.php", {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+  });
+  const text = (await upstream.text()).trim();
+  if (!upstream.ok || !/^https:\/\/files\.catbox\.moe\//.test(text)) {
+    throw new Error(`Catbox upload failed with status ${upstream.status}: ${text.slice(0, 120)}`);
+  }
+  return text;
+}
+
 app.post("/api/upload", requireAuth, uploadSingleImage, asyncHandler(async (req, res) => {
   if (!req.file) {
     throw new AppError(400, "VALIDATION_ERROR", "Validation failed.", { image: "Image file is required." });
   }
-  const apiKey = process.env.IMGBB_API_KEY;
-  if (!apiKey) {
-    throw new AppError(502, "UPLOAD_FAILED", "Image upload is not configured. Please try again later.");
-  }
-  let result;
   try {
-    const form = new FormData();
-    form.append("image", req.file.buffer.toString("base64"));
-    const upstream = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`, {
-      method: "POST",
-      body: form,
-    });
-    result = await upstream.json().catch(() => null);
-    if (!upstream.ok || !result?.data?.url) throw new Error("ImgBB upload failed");
-  } catch {
-    throw new AppError(502, "UPLOAD_FAILED", "Image upload failed. Please try again.");
+    const url = await uploadToImgBB(req);
+    return res.json({ data: { url } });
+  } catch (err) {
+    console.error("[upload] ImgBB failed, trying Catbox fallback:", err?.message || err);
   }
-  res.json({ data: { url: result.data.url } });
+  try {
+    const url = await uploadToCatbox(req);
+    return res.json({ data: { url } });
+  } catch (err) {
+    console.error("[upload] Catbox fallback failed:", err?.message || err);
+  }
+  throw new AppError(502, "UPLOAD_FAILED", "Image upload failed. Please try again.");
 }));
 
 // ===== ROUTES: VENDOR MENU ITEMS =====
